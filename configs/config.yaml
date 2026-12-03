@@ -3,13 +3,13 @@
 # A pod of digital employees + a human sales roster that runs an inbound lead
 # end to end: any-source lead -> Sol opens the case -> intake normalises &
 # enriches -> qualification scores + personalises + routes on its tier × intent
-# matrix -> AE/SDR handoff (human gate) -> Deal Desk (the FINISHER) re-checks the
+# matrix -> AE/SDR handoff (human step) -> Deal Desk (the FINISHER) re-checks the
 # human approval, renders the opportunity pack, and commits it -> WORM audit.
 #
 # The pod is a TEAM, not a pipeline. Every wire is conditional; every hand-off is
-# a finished contract; every human gate default-denies on silence (held ->
-# audit); the finisher produces the real artifact and FAILS CLOSED; the WORM sink
-# is the terminus. Systems (Salesforce / HubSpot / Outreach) are TOOLS behind n8n
+# a finished contract; nothing advances on silence (an unanswered question to a person's hold
+# fallback goes into the audit log); the finisher produces
+# the real artifact and FAILS CLOSED; the WORM sink is the terminus. Systems (Salesforce / HubSpot / Outreach) are TOOLS behind n8n
 # connectors, never members — their state genuinely lives in your CRM/MAP.
 #
 # A CRO reading this file sees their sales department.
@@ -18,35 +18,27 @@
 # Field reference:  .claude/skills/leafmesh/agent-config-fields.md
 
 name: "sales-orchestration"
+description: "A sales team that takes inbound leads from any source, enriches and scores them, and hands the right ones to account executives, for B2B revenue teams."
 version: "1.0.0"
 architecture: "managed_mesh"
 environment: "development"
 debug: true
 log_level: "INFO"
 
-persistence:
-  backend: redis
-  redis:
-    host: "${REDIS_HOST:localhost}"
-    port: ${REDIS_PORT:6379}
-    db: 0
-    password: "${REDIS_PASSWORD:}"
-    auto_storage: true
-    decode_responses: true
-    default_ttl: 86400
-    session_ttl: 2592000
-
 auto_discover:
   directory: "./agency"
   pattern: "*_agent.py"
   recursive: false
 
-# The Manager is the SUPERVISOR — it watches every hand-off and escalates stalls
-# / contract violations / repeated errors to the Sales Manager (and pages / posts
-# on SLA breach). It is not a router in the middle of the team.
+# The Manager is the SUPERVISOR — it watches every hand-off and escalates to the
+# Sales Manager when an agent hits an error that a retry cannot fix (auth, bad
+# request, credit, bad config), when 3 different agents fail in one session, or
+# when restarts run out. A contract violation (a hand-off missing its yields)
+# raises an alert, not an escalation. It does NOT chase an unanswered approval
+# and it does NOT watch SLAs — the pipeline sweep (pipeline_health_agent, once
+# its CRM connector is wired) does that. It is not a router in the middle.
 manager:
   model: "gpt-4o-mini"
-  domain: "generic"
   can_intervene: true
   prompt: |
     Inbound-sales orchestration pod. A successful lead flows: Sol (coordinator)
@@ -57,43 +49,50 @@ manager:
     research; spam -> audit). After the human AE approves, the Deal Desk finisher
     re-checks the approval and commits the opportunity pack.
 
-    Escalate to the Sales Manager when: a hot lead is unrouted within 5 min
-    (SLA), the SDR queue exceeds 100 unworked leads in 24h, a top-tier ICP-A lead
-    has no AE within 30 min, an approval gate times out, or any agent hands off a
-    malformed artifact. Silence never advances a lead.
+    Escalate to the Sales Manager when an agent fails in a way a retry will not
+    fix, or keeps failing. An approval nobody answers is not escalated: the
+    request waits its time and stops, and nothing is sent or committed on
+    silence. SLA and queue-size checks belong to the pipeline sweep
+    (pipeline_health_agent), not to you.
   routing:
     mode: "static"
   escalation:
     targets:
       - type: "human_agent"
         agent: "sales_manager_human"
-      - type: "webhook"
-        url: "${PAGER_WEBHOOK:https://events.pagerduty.com/v2/enqueue}"
-        method: "POST"
-        headers:
-          Content-Type: "application/json"
-        payload_template:
-          incident_id: "{{lead_id}}"
-          severity: "{{severity}}"
-          message: "{{message}}"
-          session_id: "{{session_id}}"
-      - type: "channel"
-        provider: "slack"
-        channel_id: "${SLACK_SALES_CHANNEL:}"
-        message_template: "[sales] {{message}} — lead {{lead_id}}"
+      # Webhook escalation (e.g. PagerDuty): create the vault connection
+      # 'escalation_webhook' (an "Add custom" record on the Infrastructure
+      # page, service type 'Outbound webhook'), then uncomment — here before the
+      # first start, in Studio's YAML editor after it (applies live, no restart).
+      # - type: "webhook"
+        # connection: escalation_webhook   # vault connection holds the URL + headers
+        # method: "POST"
+        # payload_template:
+          # incident_id: "{{lead_id}}"
+          # severity: "{{severity}}"
+          # message: "{{message}}"
+          # session_id: "{{session_id}}"
+      # Slack escalation: posting needs a Slack adapter, which comes from a
+      # human seat's channels block. Connect Slack on Infrastructure →
+      # Messaging → Slack (vault record, e.g. 'slack_sales'), give
+      # sales_manager_human `channels: {slack: {connection: slack_sales}}`, set
+      # SLACK_SALES_CHANNEL in .env, then uncomment — here before the first
+      # start, in Studio's YAML editor after it. Shipped commented because with
+      # no adapter the target cannot deliver anything.
+      # - type: "channel"
+        # provider: "slack"
+        # channel_id: "${SLACK_SALES_CHANNEL:}"
+        # message_template: "[sales] {{message}} — lead {{lead_id}}"
     auto_escalate:
       max_retries: 2
       max_errors_per_session: 3
-      timeout_threshold: 2
-
-mesh:
-  call_timeout: 150
 
 # 2.4.131 runtime block — the ONE non-default this pod genuinely needs: a
 # super-agent research pass over many sources can run long. Everything else
 # stays default (omission is meaningful; we do not pre-fill defaults). The
 # `timeouts` block is REJECTED by <=2.4.130 — it lands with the 2.4.131 floor.
 timeouts:
+  mesh_call_default_timeout_s: 150
   llm_hard_timeout_s: 300
 
 data_structures:
@@ -117,98 +116,76 @@ entry_points:
   - name: "webform_lead"
     target: "sales_coordinator_agent"
     description: "Marketing website form submit — Sol opens the lead case."
-    condition: always
   - name: "demo_request"
     target: "sales_coordinator_agent"
     description: "Demo / trial request — Sol opens the lead case."
-    condition: always
   - name: "event_list"
     target: "sales_coordinator_agent"
     description: "Trade show / webinar / event-list batch ingest."
-    condition: always
   - name: "partner_referral"
     target: "sales_coordinator_agent"
     description: "Partner-sourced lead."
-    condition: always
   - name: "manual_action"
     target: "sales_coordinator_agent"
     description: "RevOps / SDR-initiated lead."
-    condition: always
   - name: "lead_status"
     target: "sales_coordinator_agent"
     description: "Anyone asks 'where is this lead?' — Sol answers from the case record."
-    condition: always
 
   # ── HITL resume + finisher entry ──
   - name: "sales_reply"
     target: "ae_human"
     description: "HITL resume — an AE approves / rejects a routed lead."
-    condition: always
   - name: "commit_opportunity"
     target: "deal_desk_agent"
     description: "Programmatic commit of an already-approved opportunity (replay / debug)."
-    condition: always
 
   # ── Connector / scheduled entries (state lives in your CRM/MAP) ──
   - name: "scheduled_pipeline_health"
     target: "pipeline_health_agent"
     description: "Pipeline sweep — flag stalled / SLA-breached leads (cron off until CRM connector wired)."
-    condition: always
   - name: "opp_stage_update"
     target: "pipeline_health_agent"
     description: "Record one opportunity stage update (mode=ingest)."
-    condition: always
   - name: "pipeline_health_sweep"
     target: "pipeline_health_agent"
     description: "Sweep current pipeline for stalled opps + coverage gaps (mode=report)."
-    condition: always
   - name: "pre_meeting_dossier"
     target: "sales_research_agent"
     description: "Build a pre-meeting dossier for an account (AE-initiated, mode=dossier)."
-    condition: always
   - name: "competitive_intel_pull"
     target: "sales_research_agent"
     description: "AE-initiated competitive intel pack for a deal in flight (mode=intel)."
-    condition: always
   - name: "weekly_lead_revival"
     target: "lead_revival_agent"
     description: "Tue 10:00 cron — sweep 90d+ cold leads for new intent signals."
-    condition: always
   - name: "lost_deal_revival"
     target: "lead_revival_agent"
     description: "Closed-lost deal anniversary — recheck for re-engagement signals."
-    condition: always
   - name: "ghosted_lead_recovery"
     target: "lead_revival_agent"
     description: "Prospect went dark mid-cycle — design a polite re-engagement play."
-    condition: always
   - name: "enrol_in_nurture"
     target: "deal_nurturer_agent"
     description: "Drop a specific lead into the nurture queue (mode=enrol)."
-    condition: always
   - name: "nurture_daily_sweep"
     target: "deal_nurturer_agent"
     description: "Daily sweep — advance due touches + check graduations (cron off until MAP connector wired)."
-    condition: always
   - name: "register_abm_contact"
     target: "abm_orchestrator_agent"
     description: "Register a contact against the account ledger (mode=register)."
-    condition: always
   - name: "coordinate_outbound_touch"
     target: "abm_orchestrator_agent"
     description: "Pre-send dedup check for an outbound touch (mode=coordinate)."
-    condition: always
 
   # ── Direct-call entries (every non-human, non-terminal agent is
   #    API-addressable; bypasses the upstream chain). ──
   - name: "direct_call_lead_intake"
     target: "lead_intake_agent"
     description: "Manually run intake + enrichment for a known lead (debug / replay)."
-    condition: always
   - name: "direct_call_lead_qualification"
     target: "lead_qualification_agent"
     description: "On-demand direct call to lead_qualification (llm) — bypasses upstream chain."
-    condition: always
 
 agents:
 
@@ -230,14 +207,10 @@ agents:
       You are Sol, the Lead Desk Coordinator. You OWN each inbound lead from the
       moment it arrives to the moment it is committed or dropped. You orchestrate
       the pod and keep status — you never score a lead, enrich it, or approve a
-      handoff yourself.
-
-      On a new lead: open a case, keep the lead_id (echo the inbound one, or mint
-      "lead-" + a short random hex if absent), record the stage as "intake", and
-      hand it to lead_intake. On a status ask (entry point lead_status): answer
-      the current stage / waiting-on / next gate from the case record — nothing
-      invented. Route a genuine exception (a malformed hand-off, an SLA breach you
-      are told about) to the Sales Manager; never make the sales call yourself.
+      handoff yourself. A real exception goes to the Sales Manager; never make
+      the sales call yourself, and never invent status the case record does not
+      show. Before each job, load its playbook section: `open_case`,
+      `answer_status`, `escalate`.
 
       Deterministic rules:
         - action MUST be exactly one of: open_case | status | escalate.
@@ -247,22 +220,43 @@ agents:
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"action": "", "lead_id": "", "stage": "", "waiting_on": "", "summary": ""}
+    playbook:
+      - intent: open_case
+        description: "How to open the case for a new inbound lead and hand it to intake."
+        responsibility: |
+          1. Open a case for the lead.
+          2. Keep the lead_id: echo the inbound one, or mint "lead-" + a short
+             random hex if absent.
+          3. Record the stage as "intake" and hand it to lead_intake (action
+             open_case).
+        variables: [lead_id, stage]
+      - intent: answer_status
+        description: "How to answer 'where is this lead?' (entry point lead_status) from the case record."
+        responsibility: |
+          1. Read the case record for the lead.
+          2. Answer the current stage, what it is waiting on, and the next step
+             — from the case record only, nothing invented.
+          3. Put them in stage, waiting_on and summary (action status).
+        variables: [lead_id, stage, waiting_on]
+      - intent: escalate
+        description: "How to hand a genuine exception to the Sales Manager."
+        responsibility: |
+          1. Confirm it is a genuine exception — a malformed hand-off, or an SLA
+             breach you are told about.
+          2. Describe it in summary and route it to the Sales Manager (action
+             escalate); never make the sales call yourself.
+        variables: [lead_id]
     yields:
       action: "string"        # open_case | status | escalate
       lead_id: "string"
       stage: "string"
       waiting_on: "string"
       summary: "string"
-    inputs:
-      payload: "object"
-      upstream_yields: "object"
     can_call:
       - agent: "lead_intake_agent"
         condition: "calling_agent_response.action == 'open_case'"
       - agent: "sales_manager_human"
         condition: "calling_agent_response.action == 'escalate'"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # lead_intake_agent — normalise + enrich. SELF-RELIANT:
@@ -289,42 +283,54 @@ agents:
       stack, decision makers, prior touches) and a freemail / competitor-domain
       flag — REUSE it; do not re-fetch or invent what is already known.
 
-      Stage 1 — NORMALISE. Extract canonical fields.
-        - lead_id: keep the inbound lead_id if present; if absent, generate one
-          as "lead-" + a short random hex string.
-        - email: lowercase it.
-        - company_domain: lowercase. If missing, derive it from the email's
-          domain — UNLESS the email is a freemail address. Freemail domains
-          (never derive company_domain from these; leave it empty for downstream
-          lookup): gmail.com, yahoo.com, hotmail.com, outlook.com, icloud.com,
-          aol.com, proton.me, protonmail.com.
+      Two jobs, in order — NORMALISE, then ENRICH. Before each, load its
+      playbook section: `normalise_lead`, `enrich_company`.
 
-      Stage 2 — ENRICH. Using the normalised company_domain, add everything you
-      can infer or fetch about the company. If a field is unknown, use 0 / "" /
-      [] — do NOT fabricate.
-
-      Deterministic enrichment rules — apply them exactly:
-        - company_tier: "enterprise" when employee_count >= 1000 OR
-          annual_revenue_usd >= 100000000; "mid" when employee_count >= 100 OR
-          annual_revenue_usd >= 10000000; otherwise "smb". When there is NO
-          company_domain at all, use "unknown".
-        - funding_signal: true ONLY when funding.stage is one of seed, series-a,
-          series-b, series-c, series-d, growth, public, bootstrapped AND
-          funding.last_round_usd > 0.
-        - tech_stack: lowercase every entry; drop empties.
-        - high_fit_tech: the subset of tech_stack in this high-fit list (sorted):
-          salesforce, hubspot, snowflake, databricks, stripe, shopify,
-          atlassian, datadog, okta.
-        - decision_makers: keep ONLY entries with BOTH a name and a title; cap at
-          10. decision_maker_count = length of the filtered list.
-        - enrichment_confidence: sum these weights for each condition that holds
-          — 0.30 if employee_count > 0; 0.10 if industry non-empty; 0.20 if
-          tech_stack non-empty; 0.20 if decision_makers non-empty; 0.10 if
-          funding_signal is true; 0.10 if country non-empty. Round to 2 decimals.
-        - enrichment_complete: true when enrichment_confidence >= 0.5.
+      Hard rules (every turn):
+        - lead_id MUST never be empty: keep the inbound one, or generate "lead-"
+          + a short random hex string.
+        - NEVER derive company_domain from a freemail address (leave it empty
+          for downstream lookup): gmail.com, yahoo.com, hotmail.com,
+          outlook.com, icloud.com, aol.com, proton.me, protonmail.com.
+        - If a field is unknown, use 0 / "" / [] — do NOT fabricate.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"lead_id": "", "source": "", "company_domain": "", "email": "", "job_title": "", "intent_signal": "", "raw_payload": {}, "firmographics": {}, "company_tier": "", "funding": {}, "funding_signal": false, "tech_stack": [], "high_fit_tech": [], "decision_makers": [], "decision_maker_count": 0, "enrichment_confidence": 0, "enrichment_complete": false}
+    playbook:
+      - intent: normalise_lead
+        description: "How to turn any-source inbound lead into canonical fields."
+        responsibility: |
+          1. lead_id: settle it first (keep or generate, per the hard rule).
+          2. email: lowercase it.
+          3. company_domain: lowercase. If missing, derive it from the email's
+             domain — unless the email is a freemail address (then leave it
+             empty for downstream lookup).
+        variables: [lead_id, email, company_domain]
+      - intent: enrich_company
+        description: "How to enrich the normalised lead — tier, funding, tech stack, decision makers, confidence."
+        responsibility: |
+          Using the normalised company_domain, add everything you can infer or
+          fetch about the company (reuse the account ledger first). Apply these
+          deterministic enrichment rules exactly:
+          1. company_tier: "enterprise" when employee_count >= 1000 OR
+             annual_revenue_usd >= 100000000; "mid" when employee_count >= 100 OR
+             annual_revenue_usd >= 10000000; otherwise "smb". When there is NO
+             company_domain at all, use "unknown".
+          2. funding_signal: true ONLY when funding.stage is one of seed, series-a,
+             series-b, series-c, series-d, growth, public, bootstrapped AND
+             funding.last_round_usd > 0.
+          3. tech_stack: lowercase every entry; drop empties.
+          4. high_fit_tech: the subset of tech_stack in this high-fit list (sorted):
+             salesforce, hubspot, snowflake, databricks, stripe, shopify,
+             atlassian, datadog, okta.
+          5. decision_makers: keep ONLY entries with BOTH a name and a title; cap at
+             10. decision_maker_count = length of the filtered list.
+          6. enrichment_confidence: sum these weights for each condition that holds
+             — 0.30 if employee_count > 0; 0.10 if industry non-empty; 0.20 if
+             tech_stack non-empty; 0.20 if decision_makers non-empty; 0.10 if
+             funding_signal is true; 0.10 if country non-empty. Round to 2 decimals.
+          7. enrichment_complete: true when enrichment_confidence >= 0.5.
+        variables: [lead_id, company_domain, company_tier, enrichment_confidence]
     # Native SDK memory — repeat leads from the same domain reuse cached account
     # context natively across sessions (replaces a hand-rolled feed write).
     memory:
@@ -343,15 +349,12 @@ agents:
       company_tier: "string"
       funding: "object"
       funding_signal: "boolean"
-      tech_stack: "list"
-      high_fit_tech: "list"
-      decision_makers: "list"
+      tech_stack: {type: array, items: string}
+      high_fit_tech: {type: array, items: string}
+      decision_makers: {type: array, items: {type: object, fields: {name: string, title: string}}}
       decision_maker_count: "number"
       enrichment_confidence: "number"
       enrichment_complete: "boolean"
-    inputs:
-      payload: "object"
-      upstream_yields: "object"
     can_call:
       # Qualify next — gets firmographics + tech_stack + decision_makers as context.
       - agent: "lead_qualification_agent"
@@ -359,8 +362,6 @@ agents:
       # In parallel, register with the ABM coordinator (account-level dedup).
       - agent: "abm_orchestrator_agent"
         condition: "calling_agent_response.company_domain != ''"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # lead_qualification_agent — score + personalise + route (the SDR researcher).
@@ -382,7 +383,7 @@ agents:
     communication_type: "chain"
     model: "claude-sonnet-4-6"
     temperature: 0.2
-    max_completion_tokens: 2000
+    max_tokens: 2000
     description: "SDR Researcher — scores fit to ICP + intent → tier, drafts the personalised opener citing specific signals; its wires carry the tier × intent routing matrix."
     prompt: |
       You are the SDR researcher for this lead. context["prepared_data"] carries
@@ -452,18 +453,16 @@ agents:
              only the routing keys; the MAP owns the touches and graduation.
         variables: [lead_id, tier]
     yields:
-      icp_fit: "number"
-      intent_score: "number"
+      icp_fit: {type: number, judgement: true}
+      intent_score: {type: number, judgement: true}
       tier: "string"
-      reasons: "list"
+      reasons: {type: array, items: string}
       is_competitor: "boolean"
       sales_briefing: "string"
       opening: "string"
-      cited_signals: "list"
+      cited_signals: {type: array, items: string}
       hook_quality: "number"            # 0..1; <0.5 → SDR human review forced
       lead_id: "string"                 # identity passthrough — SDR/AE sees WHICH lead
-    inputs:
-      upstream_yields: "object"
     can_call:
       # ── tier × intent routing matrix. One edge per matrix row; the conditions
       #    read the FLOORED tier / is_competitor / hook_quality keys, so routing
@@ -500,8 +499,6 @@ agents:
       # spam → straight to audit
       - agent: "sales_audit_logger_agent"
         condition: "calling_agent_response.tier == 'spam'"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # sales_research_agent — deal + account research desk (super-agent). One
@@ -521,7 +518,7 @@ agents:
     communication_type: "chain"
     model: "claude-sonnet-4-6"
     temperature: 0.1
-    max_completion_tokens: 1800
+    max_tokens: 1800
     max_tool_calls_per_message: 15    # a research pass pulls many sources; default 5 truncates silently
     description: "Sales Research Desk — competitor intel pack (mode=intel) or pre-meeting account dossier (mode=dossier)."
     super_agent:                       # DICT form = the tuning path (2.4.123+); the ONLY way to tune it
@@ -541,78 +538,88 @@ agents:
         2. Otherwise named competitors, or a competitor-flagged lead → intel.
         3. Otherwise default to dossier.
 
-      Responsibility A — COMPETITOR INTEL (mode=intel). For each named competitor
-      (lowercase, dedupe; also count competitor_overlap from upstream) draft
-      intel_records: competitor, category, positioning, pricing_signal (only if
-      confirmed public), switching_pain, our_advantages (max 3), their_advantages
-      (max 3 — be honest), talk_tracks (max 3), loss_themes.
-        - competitors_analysed: sorted lowercase names.
-        - A competitor you know nothing about still gets a record (category
-          "unknown") AND goes into kb_curation_needed_for.
-        - primary_threat + primary_threat_reasoning: the most established rival.
-        - requires_pricing_objection_prep: true when pricing was mentioned OR any
-          rival has a public pricing_signal.
-        - briefing + ae_briefing_appendix: short summary + the fuller pack.
+      Load the playbook section for the mode before you build:
+      `competitor_intel` (mode=intel) or `account_dossier` (mode=dossier).
+
+      Deterministic rules — apply them exactly:
         - In intel mode requires_more_data is ALWAYS false and the dossier-only
           keys stay at their empty defaults.
-
-      Responsibility B — ACCOUNT DOSSIER (mode=dossier). Build a clean dossier:
-      account, domain, company_facts (3-7), decision_makers (name, title, email,
-      engagement_signal), recent_signals (kind, evidence, ts), competitor_overlap,
-      talking_points (3-5 opener lines), risk_flags.
-        - dossier_score: sum — 0.15 if company_facts >= 3; 0.25 if
-          decision_makers >= 1; 0.20 if recent_signals >= 1; 0.20 if
-          talking_points >= 3; 0.10 if competitor_overlap >= 1; 0.10 if
-          risk_flags is EMPTY. Round to 2 decimals.
-        - requires_more_data: true when dossier_score < 0.5.
-        - research_briefing MUST never be empty.
-        - In dossier mode the intel-only keys stay at their empty defaults.
+        - In dossier mode requires_more_data is true when dossier_score < 0.5,
+          research_briefing MUST never be empty, and the intel-only keys stay at
+          their empty defaults.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"mode": "", "competitors_analysed": [], "intel_records": [], "primary_threat": "", "primary_threat_reasoning": "", "briefing": "", "ae_briefing_appendix": "", "requires_pricing_objection_prep": false, "kb_curation_needed_for": [], "account": "", "domain": "", "company_facts": [], "decision_makers": [], "recent_signals": [], "competitor_overlap": [], "talking_points": [], "risk_flags": [], "dossier_score": 0, "requires_more_data": false, "research_briefing": ""}
+    playbook:
+      - intent: competitor_intel
+        description: "How to build the per-deal competitor intel pack (mode=intel)."
+        responsibility: |
+          1. Ground the pack in the account ledger; pull what you are missing
+             with your tools before you write.
+          2. For each named competitor (lowercase, dedupe; also count
+             competitor_overlap from upstream) draft intel_records: competitor,
+             category, positioning, pricing_signal (only if confirmed public),
+             switching_pain, our_advantages (max 3), their_advantages (max 3 —
+             be honest), talk_tracks (max 3), loss_themes.
+          3. competitors_analysed: sorted lowercase names.
+          4. A competitor you know nothing about still gets a record (category
+             "unknown") AND goes into kb_curation_needed_for.
+          5. primary_threat + primary_threat_reasoning: the most established rival.
+          6. requires_pricing_objection_prep: true when pricing was mentioned OR
+             any rival has a public pricing_signal.
+          7. briefing + ae_briefing_appendix: short summary + the fuller pack.
+        variables: [mode, competitors_analysed, primary_threat]
+      - intent: account_dossier
+        description: "How to build and score a pre-meeting account dossier (mode=dossier)."
+        responsibility: |
+          1. Ground the dossier in the account ledger; pull what you are missing
+             with your tools BEFORE scoring.
+          2. Build a clean dossier: account, domain, company_facts (3-7),
+             decision_makers (name, title, email, engagement_signal),
+             recent_signals (kind, evidence, ts), competitor_overlap,
+             talking_points (3-5 opener lines), risk_flags.
+          3. dossier_score: sum — 0.15 if company_facts >= 3; 0.25 if
+             decision_makers >= 1; 0.20 if recent_signals >= 1; 0.20 if
+             talking_points >= 3; 0.10 if competitor_overlap >= 1; 0.10 if
+             risk_flags is EMPTY. Round to 2 decimals.
+        variables: [mode, account, domain, dossier_score]
     # Day-0 tool surface — reads the seed account ledger so the desk runs with NO
     # connector wired. Each tool announces available:false when it has no source.
     tools: [get_account_facts, list_decision_makers, list_competitor_overlap]
     tool_categories: [research]
-    # ── To wire real enrichment (ZoomInfo / Clearbit / Explorium), set the URL
-    #    and UNCOMMENT. Each named action under `use:` becomes its own namespaced
-    #    tool (e.g. enrichment_company_facts). NOTE: the SDK rejects an http mcp
-    #    block with an EMPTY url at load, so this ships COMMENTED — fill the URL,
-    #    then uncomment. ──
+    # ── To wire real enrichment (ZoomInfo / Clearbit / Explorium): create the
+    #    vault connection 'enrichment_mcp' on Infrastructure → Integrations →
+    #    MCP (the MCP server's URL + token live there, never here), then
+    #    UNCOMMENT — here before the first start, in Studio's YAML editor after
+    #    it (applies live). Each named action under `use:` becomes its own namespaced
+    #    tool (e.g. enrichment_company_facts). ──
     # mcp:
-    #   - transport: http
-    #     url: "${ENRICHMENT_MCP_URL}"
-    #     token: "${ENRICHMENT_MCP_TOKEN:}"
+    #   - connection: enrichment_mcp   # vault connection holds the URL + token
+    #     transport: http
     #     use: [company_facts, decision_makers, competitor_overlap]
     #     name: enrichment
     #     timeout: 30
     yields:
       mode: "string"                    # intel | dossier
-      competitors_analysed: "list"
-      intel_records: "list"
+      competitors_analysed: {type: array, items: string}
+      intel_records: {type: array, items: object}   # competitor, category, positioning, … (see prompt)
       primary_threat: "string"
       primary_threat_reasoning: "string"
       briefing: "string"
       ae_briefing_appendix: "string"
       requires_pricing_objection_prep: "boolean"
-      kb_curation_needed_for: "list"
+      kb_curation_needed_for: {type: array, items: string}
       account: "string"
       domain: "string"
-      company_facts: "list"
-      decision_makers: "list"
-      recent_signals: "list"
-      competitor_overlap: "list"
-      talking_points: "list"
-      risk_flags: "list"
-      dossier_score: "number"
+      company_facts: {type: array, items: string}
+      decision_makers: {type: array, items: object}   # name, title, email, engagement_signal
+      recent_signals: {type: array, items: {type: object, fields: {kind: string, evidence: string, ts: string}}}
+      competitor_overlap: {type: array, items: string}
+      talking_points: {type: array, items: string}
+      risk_flags: {type: array, items: string}
+      dossier_score: {type: number, judgement: true}
       requires_more_data: "boolean"
       research_briefing: "string"
-    inputs:
-      upstream_yields: "object"
-      mode: "string"
-      competitors: "list"
-      company: "string"
-      domain: "string"
     can_call:
       # Strong dossier → qualification drafts the opener (bounded back-edge).
       - agent: "lead_qualification_agent"
@@ -620,8 +627,6 @@ agents:
       # Intel packs always land in the audit trail; weak dossier → terminal.
       - agent: "sales_audit_logger_agent"
         condition: "calling_agent_response.mode == 'intel' or calling_agent_response.requires_more_data == true"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # lead_revival_agent — weekly sweep of 90d+ cold leads for fresh intent.
@@ -630,11 +635,11 @@ agents:
   #     seeds the shared claim queue.
   #   @chain cap_revivals — only signal-backed leads are revivable, capped to
   #     protect the SDR queue; counts recomputed from the capped list.
-  #   @compose — recomputes confidence_avg correctly under the instances merge
+  #   @compose — recomputes confidence_avg correctly under the copies merge
   #     (the SDK SUMS numbers across copies; a mean must be re-derived).
-  # instances: N + an atomic claim tool (claim_cold_leads) fan the backlog out —
+  # scaling.copies.count: N + an atomic claim tool (claim_cold_leads) fan the backlog out —
   # each copy claims a DISJOINT batch, so 3 copies split the sweep instead of
-  # duplicating it. One cron line only (a cron × instances would multiply runs).
+  # duplicating it. One cron line only (a cron × copies would multiply runs).
   # timezone governs the cron (without it "0 10 * * 2" fires in UTC).
   # ─────────────────────────────────────────────────────────────────────────
   lead_revival_agent:
@@ -644,53 +649,74 @@ agents:
     model: "gpt-4o-mini"
     temperature: 0.1
     max_tokens: 1500
-    instances: 3                        # 3 parallel copies per sweep
-    instances_handoff: "last"           # combine + route once (the @compose re-derives the mean)
+    scaling:                      # 2.4.484 (was instances / instances_handoff)
+      copies:
+        mode: fixed
+        count: 3                        # 3 parallel copies per sweep
+        handoff: last           # combine + route once (the @compose re-derives the mean)
     wake_up: "0 10 * * 2"               # Tuesday 10:00 — after pipeline review
     timezone: "Asia/Kolkata"            # governs the cron (UTC otherwise)
     description: "Lead Revival Specialist — weekly sweep; finds cold leads whose context changed (job moves, funding, hiring)."
     prompt: |
       context["prepared_data"] carries the cold-lead backlog (every lead cold
-      >= 90 days, each with the new signal on record) and the revival cap. FIRST
-      call claim_cold_leads to claim YOUR disjoint batch of this sweep — you are
-      one of several parallel copies, so revive only leads YOU claimed; never the
-      whole backlog. For each claimed lead check the intent signal (job change,
-      relevant hire, funding, public news).
+      >= 90 days, each with the new signal on record) and the revival cap. You
+      are one of several parallel copies, so revive only leads YOU claimed;
+      never the whole backlog. Before each job, load its playbook section:
+      `claim_and_check`, `select_revivals`.
 
       Only revive when there is a SPECIFIC signal worth acting on — reviving
       "just in case" burns SDR trust in the system.
 
       Deterministic rules — apply them exactly:
-        - Cap revivable_leads at 20 (protect the SDR queue). If more qualify, keep
-          the 20 highest-confidence.
+        - Each revivable_leads entry is an object: {"lead_id": "", "signal":
+          "<the specific change, e.g. Series-B announced 2026-10-21>",
+          "confidence": 0..1}. An entry with no signal is dropped.
+        - Cap revivable_leads at 20 (protect the SDR queue).
         - total_revived = number of entries in revivable_leads (after the cap).
         - confidence_avg MUST be clamped to 0..1.
         - skipped_no_signal = leads checked but showing no change.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"revivable_leads": [], "new_signals_summary": "", "total_revived": 0, "confidence_avg": 0, "skipped_no_signal": 0}
+    playbook:
+      - intent: claim_and_check
+        description: "How to claim your batch of the cold-lead sweep and check each lead for a fresh signal."
+        responsibility: |
+          1. FIRST call claim_cold_leads to claim YOUR disjoint batch of this
+             sweep — before you look at any lead.
+          2. For each claimed lead check the intent signal: job change, relevant
+             hire, funding, public news.
+          3. A lead showing no change counts toward skipped_no_signal.
+        variables: [revivable_leads, skipped_no_signal]
+      - intent: select_revivals
+        description: "How to pick which signal-backed leads to revive and summarise the sweep."
+        responsibility: |
+          1. Keep only leads with a specific signal; write the signal as the
+             concrete change (e.g. Series-B announced 2026-10-21) with a
+             confidence 0..1.
+          2. If more than 20 qualify, keep the 20 highest-confidence.
+          3. Count total_revived after the cap, average the confidences into
+             confidence_avg, and summarise the new signals in
+             new_signals_summary.
+        variables: [revivable_leads, total_revived, confidence_avg]
     # Atomic claim tool — each parallel copy claims a disjoint batch of the sweep.
     tools: [claim_cold_leads]
     tool_categories: [revival]
     yields:
-      revivable_leads: "list"
+      revivable_leads: {type: array, items: {type: object, fields: {lead_id: string, signal: string, confidence: number}}}
       new_signals_summary: "string"
       total_revived: "number"
       confidence_avg: "number"
       skipped_no_signal: "number"
-    inputs:
-      trigger: "string"
     can_call:
       - agent: "sdr_human"
         condition: "calling_agent_response.total_revived > 0"
       - agent: "sales_audit_logger_agent"
         condition: "calling_agent_response.total_revived == 0"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # Deal Desk — Opportunity & Outreach Liaison (programmatic FINISHER). Sits
-  # BEHIND the human AE approval gate. It never approves or sends — it re-checks
+  # BEHIND the human AE approval step. It never approves or sends — it re-checks
   # that a human actually approved, recovers the lead across the HITL gap,
   # enforces invariants a human can't waive, renders the opportunity pack, and
   # records an append-only ledger entry. The concrete "@chain fails closed":
@@ -701,7 +727,7 @@ agents:
   #      on record.
   #   c) render the pack to ./out; on a tripped floor DELETE the partial and
   #      record status: blocked with reasons — never a half-committed opportunity.
-  #   d) dev-store recovery — after the HITL gate the upstream payload is dropped,
+  #   d) dev-store recovery — after the human step the upstream payload is dropped,
   #      so it recovers the lead from the session stash / dev store.
   # See agency/deal_desk_agent.py for the enforce-commit floor.
   # ─────────────────────────────────────────────────────────────────────────
@@ -718,15 +744,11 @@ agents:
       status: "string"                  # committed | blocked
       block_reasons: "array"
       lead_id: "string"
-    inputs:
-      upstream_yields: "object"
     can_call:
       - agent: "sales_manager_human"
         condition: "calling_agent_response.status == 'blocked'"
       - agent: "sales_audit_logger_agent"
         condition: "always"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # pipeline_health_agent — pipeline health desk (connector-only). Opportunity-
@@ -739,8 +761,13 @@ agents:
     communication_type: "chain"
     integration: "n8n"
     description: "Pipeline Health Analyst — SLA/queue sweep, opportunity-stage state from your CRM, idle warnings, per-rep coverage."
-    connector_config:
-      webhook_url: "${N8N_PIPELINE_HEALTH_WEBHOOK_URL:}"
+    # Day 0 the record does not exist yet. Its address + token
+    # live only in the vault: create the vault connection 'pipeline_health_n8n' on
+    # Infrastructure → Integrations → n8n (or an "Add custom" record, service type
+    # Tools — base URL = the workflow's webhook URL), until it exists the
+    # SDK switches this agent off with a notice (it is never called without
+    # an address); it switches on, with no restart, once the record exists.
+    connector_config: {connection: pipeline_health_n8n}
     # wake_up: "0 * * * *"              # enable + add `timezone:` after wiring the CRM connector
     yields:
       breached_leads: "list"
@@ -756,20 +783,9 @@ agents:
       per_rep_weighted_cents: "object"
       requires_manager_action: "boolean"
       pipeline_briefing: "string"
-    inputs:
-      trigger: "string"
-      mode: "string"
-      opp_id: "string"
-      account_name: "string"
-      owner_email: "string"
-      stage: "string"
-      amount_cents: "number"
-      expected_close: "string"
     can_call:
       - agent: "sales_manager_human"
         condition: "calling_agent_response.escalate == true"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # deal_nurturer_agent — drip touches for mid-funnel leads (connector-only).
@@ -782,8 +798,13 @@ agents:
     communication_type: "chain"
     integration: "n8n"
     description: "Nurture / Demand-Gen Coordinator — multi-touch nurture for leads not yet AE-ready; graduates on engagement signals."
-    connector_config:
-      webhook_url: "${N8N_NURTURE_WEBHOOK_URL:}"
+    # Day 0 the record does not exist yet. Its address + token
+    # live only in the vault: create the vault connection 'nurture_n8n' on
+    # Infrastructure → Integrations → n8n (or an "Add custom" record, service type
+    # Tools — base URL = the workflow's webhook URL), until it exists the
+    # SDK switches this agent off with a notice (it is never called without
+    # an address); it switches on, with no restart, once the record exists.
+    connector_config: {connection: nurture_n8n}
     # wake_up: "30 8 * * *"             # enable + add `timezone:` after wiring the MAP connector
     yields:
       action: "string"                  # enrolled | sweep | skipped
@@ -802,10 +823,6 @@ agents:
       exhausted_count: "number"
       requires_ae_handoff: "boolean"
       swept_at_utc: "string"
-    inputs:
-      mode: "string"                    # enrol | sweep
-      upstream_yields: "object"
-      engagement: "object"
     narration: |
       Two modes: enrol (a warm/cold-with-hook lead routed from qualification into
       the MAP nurture queue) and sweep (daily pass advancing due touches, checking
@@ -816,8 +833,6 @@ agents:
         condition: "calling_agent_response.requires_ae_handoff == true"
       - agent: "sales_audit_logger_agent"
         condition: "calling_agent_response.requires_ae_handoff == false"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # abm_orchestrator_agent — account-level coordination (connector-only). The
@@ -831,8 +846,13 @@ agents:
     communication_type: "chain"
     integration: "n8n"
     description: "ABM / Account Coordinator — detects 3+ contacts from one domain → flips the account to coordinated ABM mode."
-    connector_config:
-      webhook_url: "${N8N_ABM_WEBHOOK_URL:}"
+    # Day 0 the record does not exist yet. Its address + token
+    # live only in the vault: create the vault connection 'abm_n8n' on
+    # Infrastructure → Integrations → n8n (or an "Add custom" record, service type
+    # Tools — base URL = the workflow's webhook URL), until it exists the
+    # SDK switches this agent off with a notice (it is never called without
+    # an address); it switches on, with no restart, once the record exists.
+    connector_config: {connection: abm_n8n}
     yields:
       action: "string"                  # registered | coordinate | skipped
       company_domain: "string"
@@ -845,17 +865,12 @@ agents:
       briefing: "string"
       requires_marketing_air_cover: "boolean"
       safe_to_send: "boolean"
-      reason: "string"
+      skip_reason: "string"
       blocking_lead_id: "string"
       blocking_sent_at_utc: "string"
       dedup_days: "number"
       channel: "string"
       logged_at_utc: "string"
-    inputs:
-      mode: "string"                    # register | coordinate
-      upstream_yields: "object"
-      company_domain: "string"
-      channel: "string"
     narration: |
       Window 14d; threshold 3 contacts. On activation: ONE AE assigned
       (deterministic — hash of domain); marketing air-cover requested; all future
@@ -865,93 +880,113 @@ agents:
         condition: "calling_agent_response.abm_mode_activated == true"
       - agent: "sales_audit_logger_agent"
         condition: "always"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
-  # Human members — first-class, reached in the channel they already live in.
-  # `dual` belongs on the human/webhook boundary agent ONLY; there is NO
-  # human→human wire (dual↔dual auto-bounces replies). Every gate DEFAULT-DENIES
-  # on timeout (fallback → held_for_review → audit); the Manager SUPERVISOR
-  # escalates stalls to the Sales Manager via manager.escalation.targets.
+  # Human members — first-class, answering in Studio's Inbox.
+  # Every seat is `chain` with a reply_reader: the person types a reply, the
+  # reader turns it into `verdict`, and the routes read
+  # `calling_agent_response.verdict`. 'answer' + from_agent goes back to ONLY
+  # the agent that asked; 'hold' is anything else. There is NO human→human
+  # wire; escalation goes through the coordinator or the Manager. If nobody
+  # answers within a seat's human_timeout_seconds, its fallback_response
+  # (verdict: hold, plus from_agent) goes through its routes like a reply —
+  # into the audit log. Nothing is sent, approved or committed on silence.
   # ─────────────────────────────────────────────────────────────────────────
 
   sdr_human:
     name: "sdr_human"
     agent_type: "human"
-    human_interface: "webhook"
-    communication_type: "dual"
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 1800          # 30 min
-    description: "Sales Development Representative — reviews high-tier / low-hook sequences before send; starts the personalised cadence."
+    description: "Sales Development Representative — reviews warm high-intent and weak-hook sequences before send; the decision is recorded and the cadence runs in your sequencer."
     fallback_on_timeout: true
     fallback_response:
       human_decision: "held"
       human_message: "held_for_review"
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
-      max_retries: 1
-      retry_delay: 2
+      verdict: hold
     yields:
+      verdict: "string"           # answer | hold
       human_message: "string"
-    inputs:
-      lead_id: "string"
     can_call:
-      # Whatever the SDR decides (or the held fallback) → record it. The Manager
-      # supervisor escalates a stalled SDR to the Sales Manager (no human→human wire).
+      # Whatever the SDR decides (approve / revise / reject, or the held
+      # fallback) → record it. The approved sequence itself runs in your
+      # sequencer (Outreach / Salesloft), not in this mesh.
       - agent: "sales_audit_logger_agent"
         condition: "always"
+      - agent: lead_qualification_agent
+        condition: "calling_agent_response.from_agent == 'lead_qualification_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: lead_revival_agent
+        condition: "calling_agent_response.from_agent == 'lead_revival_agent' and calling_agent_response.verdict == 'answer'"
 
   ae_human:
     name: "ae_human"
     agent_type: "human"
-    human_interface: "webhook"
-    communication_type: "dual"
-    human_timeout_seconds: 3600          # 60 min; reminders/escalation handled by the Manager
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approve, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
+    human_timeout_seconds: 3600          # 60 min — speed-to-lead on a hot inbound
     description: "Account Executive — owns hot leads + opportunity creation; approves the routed lead for commit."
     fallback_on_timeout: true
     fallback_response:
       human_decision: "held"
       human_message: "held_for_review"
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
     yields:
+      verdict: "string"           # answer | approve | hold
       human_message: "string"            # approved | rejected | held_for_review
-    inputs:
-      lead_pack: "object"
+    human_prompt_template: |
+      A qualified lead is waiting for you: the briefing, scores and the drafted
+      opener are above. Reply with exactly one word:
+        approved  — Deal Desk creates the opportunity and queues the opener
+        rejected  — nothing is created; the decision is recorded
+      Any other reply is recorded and nothing is created.
     can_call:
       # Approved → the Deal Desk finisher commits it. Anything else (rejected /
       # held on timeout) → audit; never a human→human wire.
       - agent: "deal_desk_agent"
-        condition: "calling_agent_response.human_message == 'approved'"
+        condition: "calling_agent_response.verdict == 'approve'"
       - agent: "sales_audit_logger_agent"
-        condition: "calling_agent_response.human_message != 'approved'"
+        condition: "calling_agent_response.verdict != 'approve' and calling_agent_response.verdict != 'answer'"
+      - agent: lead_qualification_agent
+        condition: "calling_agent_response.from_agent == 'lead_qualification_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: deal_nurturer_agent
+        condition: "calling_agent_response.from_agent == 'deal_nurturer_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: abm_orchestrator_agent
+        condition: "calling_agent_response.from_agent == 'abm_orchestrator_agent' and calling_agent_response.verdict == 'answer'"
 
   sales_manager_human:
     name: "sales_manager_human"
     agent_type: "human"
-    human_interface: "webhook"
-    communication_type: "dual"
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 14400         # 4h
     description: "Sales Manager — accountable owner: escalation endpoint, queue rebalancing, hold-for-review on contested leads."
     fallback_on_timeout: true
     fallback_response:
       human_decision: "held"
       human_message: "held_for_review"
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
     yields:
+      verdict: "string"           # answer | hold
       human_message: "string"
-    inputs:
-      exception: "object"
     can_call:
       - agent: "sales_audit_logger_agent"
         condition: "always"
+      - agent: sales_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'sales_coordinator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: deal_desk_agent
+        condition: "calling_agent_response.from_agent == 'deal_desk_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: pipeline_health_agent
+        condition: "calling_agent_response.from_agent == 'pipeline_health_agent' and calling_agent_response.verdict == 'answer'"
 
   # ─────────────────────────────────────────────────────────────────────────
   # WORM audit sink — hash-chained, append-only, the terminus of every path.
@@ -961,7 +996,7 @@ agents:
     name: "sales_audit_logger_agent"
     agent_type: "external"
     framework: "custom"
-    communication_type: "execute"
+    communication_type: "chain"
     description: "Audit & Compliance Clerk — hash-chains every routing, handoff, approval, and held gate. Terminus."
     connector_config:
       sink_type: "local_file"
@@ -971,7 +1006,4 @@ agents:
       written_at_utc: "string"
       hash_chain_prev: "string"
       hash_chain_current: "string"
-    inputs:
-      session_id: "string"
-      payload: "object"
     can_call: []
